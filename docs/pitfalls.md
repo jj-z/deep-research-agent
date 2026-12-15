@@ -162,6 +162,20 @@ token 用量: {"input_tokens": 25, "output_tokens": 917,
   到 SPEC P2 的 F15「多模型路由」再拆成便宜模型 + 强模型
 - 推理模型响应更慢，M1 的脚本感受不明显，M2 接 SSE 时才明显
 
+### 坑 13：Tavily 被 Cloudflare 拦截，改用智谱 web_search
+
+现象：打开 `auth.tavily.com` 直接看到 "Sorry, you have been blocked / You are unable to access tavily.com"。
+这是 Cloudflare 的 IP 风控（常见触发：代理/VPN、机房 IP、短时间多次跳转），不是账号问题，
+页面给出的处理办法只有"联系站长"。
+
+- 换网络（关代理、换热点）不一定能过，因为封的是出口 IP
+- 本项目改用智谱自带的 Web Search 接口：
+  `POST {LLM_BASE_URL}/web_search`，鉴权与 chat 完全一致（同一把 key）
+- `.env` 的 `SEARCH_API_KEY` 留空即复用 `LLM_API_KEY`，见 `src/dra/tools/web_search.py`
+- 教学价值：**工具层要能换供应商**。`web_search()` 对外只暴露 `list[SearchResult]`，
+  上层 Agent 不关心背后是 Tavily 还是智谱
+
+
 
 
 
