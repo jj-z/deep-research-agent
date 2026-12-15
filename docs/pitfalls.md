@@ -142,6 +142,27 @@ InterfaceError: Psycopg cannot use the 'ProactorEventLoop' to run in async mode.
    `asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())`，
    注意必须在 uvicorn 建 loop **之前**设置，写在 `main.py` 里已经来不及。
 
+### 坑 12：`glm-4.6` 的思维链 token 算在 output 里，成本远高于正文长度
+
+第一次调用 `scripts/check_llm.py` 的实测结果：
+
+```
+回复: LangGraph 的 Checkpoint 用于在图执行的每个步骤后自动保存状态快照……（约 50 字）
+token 用量: {"input_tokens": 25, "output_tokens": 917,
+             "output_token_details": {"reasoning": 885}}
+```
+
+正文只有几十个字，但 `output_tokens` 是 917，其中 885 是**推理过程**（reasoning）。
+这段推理按输出 token 计费，且 `temperature=0` 也关不掉它。
+
+对项目的三个影响：
+
+- 单任务成本估算不能用"报告字数"来算，要按 token 实测（M5 的评测指标里必须统计）
+- 简单节点（比如"判断检索结果够不够"）用推理模型很浪费，M1 先用统一模型跑通，
+  到 SPEC P2 的 F15「多模型路由」再拆成便宜模型 + 强模型
+- 推理模型响应更慢，M1 的脚本感受不明显，M2 接 SSE 时才明显
+
+
 
 
 
