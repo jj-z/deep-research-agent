@@ -175,6 +175,33 @@ token 用量: {"input_tokens": 25, "output_tokens": 917,
 - 教学价值：**工具层要能换供应商**。`web_search()` 对外只暴露 `list[SearchResult]`，
   上层 Agent 不关心背后是 Tavily 还是智谱
 
+### 坑 14：智谱静默忽略 `response_format`，`with_structured_output` 必须显式用 function calling
+
+现象：`llm.with_structured_output(DraftReport)` 在智谱上直接失败，报
+
+```
+pydantic_core.ValidationError: 1 validation error for DraftReport
+  Invalid JSON: expected value at line 1 column 1 [input_value='## 研究报告：LangGr...']
+```
+
+看着像"模型没按格式输出"，实际是兼容性差异：
+
+- `langchain-openai` 默认用 OpenAI 的 `response_format={"type":"json_schema"}` 强制结构化输出
+- **智谱不支持这个参数，而且不报错**，直接把 markdown 当普通回复返回
+- 于是 LangChain 拿 markdown 去 `model_validate_json()`，在 Pydantic 层才炸，报错信息指向 JSON 而不是"供应商不支持"
+
+解法（已在 `src/dra/agents/writer.py`）：
+
+```python
+llm.with_structured_output(DraftReport, method="function_calling")
+```
+
+`function_calling` 走 tools 协议，智谱支持，行为稳定。
+
+经验：**兼容 OpenAI 协议 ≠ 支持全部参数**。换供应商后要逐个验证这些"增强参数"
+（`response_format`、`tools`、`logprobs`、`parallel_tool_calls`），别假设默认值可用。
+
+
 
 
 
