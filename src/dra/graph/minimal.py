@@ -1,4 +1,4 @@
-"""M0 的最小可运行图：两个节点 + 一条条件边。
+﻿"""M0 的最小可运行图：两个节点 + 一条条件边。
 
 图长这样（箭头表示状态流转）：
 
@@ -16,11 +16,22 @@
 3. **END**：内置常量，表示图结束；路由函数返回 END 就是在说"收工"。
 """
 
-from typing import Literal
+from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from dra.graph.state import ResearchState
+
+class MinimalState(TypedDict):
+    """M0 演示用的最小状态。
+
+    它和 M2 的 `ResearchState`（`graph/state.py`）没有继承关系：
+    M0 的目的是单独验证"条件边能形成循环"，字段越少越容易看清机制。
+    """
+
+    question: str
+    draft: str
+    rounds: int
+    verdict: Literal["revise", "pass"]
 
 # 草稿字数达到这个长度才算"内容充分"。取值要能被演示出来：正常问题跑 2 轮达标，
 # 极短问题永远达不到，从而触发下面的循环上限。真实项目里这里换成"证据条数是否够"。
@@ -29,7 +40,7 @@ PASS_MIN_LENGTH = 45
 MAX_ROUNDS = 3
 
 
-def draft_node(state: ResearchState) -> dict[str, str | int]:
+def draft_node(state: MinimalState) -> dict[str, str | int]:
     """起草/改写节点：把问题写成草稿，每轮多补一点内容，模拟"补充证据后重写"。
 
     真实项目里这里是调 LLM 根据检索到的证据成稿；M0 用字符串拼接代替，
@@ -41,7 +52,7 @@ def draft_node(state: ResearchState) -> dict[str, str | int]:
     return {"draft": draft, "rounds": next_round}
 
 
-def review_node(state: ResearchState) -> dict[str, str]:
+def review_node(state: MinimalState) -> dict[str, str]:
     """审校节点：判断草稿是否达标。
 
     这里故意用客观规则（字数够不够）而不是模型打分：M0 的目标是验证编排，
@@ -53,7 +64,7 @@ def review_node(state: ResearchState) -> dict[str, str]:
     return {"verdict": verdict}
 
 
-def route_after_review(state: ResearchState) -> str:
+def route_after_review(state: MinimalState) -> str:
     """条件边的路由函数：决定审校之后去哪。
 
     判断顺序很重要——**先判上限，再判质量**。反过来的话，一旦质量永远不达标，
@@ -77,7 +88,7 @@ def build_minimal_graph(checkpointer=None):
     返回的是 `CompiledStateGraph`，提供 invoke（一次性跑完）、stream（逐节点输出）、
     get_state / get_state_history（读回已落库的状态）等方法。
     """
-    graph = StateGraph(ResearchState)
+    graph = StateGraph(MinimalState)
 
     graph.add_node("draft", draft_node)
     graph.add_node("review", review_node)
@@ -98,7 +109,7 @@ def build_minimal_graph(checkpointer=None):
 
 def run(question: str) -> None:
     """跑一次图并把每个节点的流转打印出来，用来肉眼确认"循环真的发生了"。"""
-    initial: ResearchState = {
+    initial: MinimalState = {
         "question": question,
         "draft": "",
         "rounds": 0,
@@ -116,3 +127,4 @@ if __name__ == "__main__":
 
     print("\n=== 场景 B：极短问题，永远不达标，被 MAX_ROUNDS 截断 ===")
     run("循环")
+

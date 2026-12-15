@@ -1,24 +1,69 @@
-"""图的共享状态（state）定义：所有节点都读写这一份数据。
+"""M2 的图状态：五个节点共享的同一份数据。
 
-**TypedDict 是什么**：它只在"类型检查"层面描述一个 dict 允许有哪些键、值是什么类型，
-运行时它就是个普通 dict，不做任何校验（这点和 Pydantic 完全不同，Pydantic 才对应前端的 Zod）。
-LangGraph 需要它，是因为要据此知道状态里有哪些字段、以及字段如何合并。
+这是 M2 最关键的设计文件之一。三个要点：
 
-为什么 M0 就要用它：StateGraph 的状态必须有一个 schema，这是框架 API 的硬要求；
-而字段级的合并策略（reducer）属于 M2 的内容，这里先只用"后写覆盖先写"的默认行为。
+1. **状态字段就是节点之间唯一的通信方式**。节点不互相调用，只读写状态，
+   所以"谁能看到什么"完全由字段决定。
+2. **reducer 决定"多个节点写同一字段时怎么合并"**。默认行为是覆盖（后写赢），
+   用 `Annotated[list[...], operator.add]` 则变成"追加"。
+   evidence / queries 用追加，是因为 Searcher 会多轮往里加东西，覆盖会丢掉前几轮的证据。
+3. **状态必须能被序列化**。它要存进 PostgreSQL 的 checkpoint，所以这里用 TypedDict（本质是 dict），
+   不直接塞 Pydantic 模型或自定义类——msgpack 编码不了任意对象，会在落库时报错。
 """
 
-from typing import Literal, TypedDict
+import operator
+from typing import Annotated, Literal, TypedDict
+
+
+class Evidence(TypedDict):
+    """一条证据：Searcher 检索到的原始片段。"""
+
+    # 这条证据是为哪个子问题检索到的。M5 的"覆盖度"指标按它统计
+    question: str
+    source: str
+    content: str
+    # 相关性评分 0–1。Critic 用它判断"证据够不够"，不需要再读一遍全文
+    score: float
+
+
+class Citation(TypedDict):
+    """一条引用：报告里的论点指向哪条证据。
+
+    这里存 evidence_list 的下标而不是再复制一遍原文，
+    避免同一条证据被引用三次就存三份内容（体积与一致性都会出问题）。
+    """
+
+    claim: str
+    evidence_index: int
+    source: str
 
 
 class ResearchState(TypedDict):
-    """最小图的状态。字段少，但每个都对应图里的一次流转。"""
+    """五节点共享状态。字段按"谁写、谁读"分组，便于排查。"""
 
+    # ---- Planner 写，所有人读 ----
     question: str
-    # 当前草稿内容，draft 节点每轮覆盖它
+    sub_questions: list[str]
+
+    # ---- Searcher 读写：还剩哪些子问题没拿到足够证据 ----
+    pending: list[str]
+    # reducer=operator.add：多轮检索的 evidence 会**累积**而不是互相覆盖
+    evidence: Annotated[list[Evidence], operator.add]
+    # 留痕：每次改写的查询都记下来，F3 要求"能看到改写后的查询"
+    queries: Annotated[list[str], operator.add]
+
+    # ---- 全局控制 ----
+    # 当前是第几轮检索。Critic 用它对照 max_iterations，防止死循环
+    iterations: int
+    max_iterations: int
+
+    # ---- Reader 写，Writer 读 ----
+    notes: list[str]
+
+    # ---- Writer 写，Critic 读 ----
     draft: str
-    # 已经跑了几轮 draft，用来判断是否要停下来（对应 M2 的循环上限，防止死循环）
-    rounds: int
-    # review 节点的结论；用 Literal 限定只能是这两个字符串，
-    # 写错值（比如 "ok"）时类型检查器能立刻发现，而不是运行时才发现路由不到
-    verdict: Literal["revise", "pass"]
+    citations: list[Citation]
+
+    # ---- Critic 写，路由函数读 ----
+    verdict: Literal["pass", "revise"]
+    revision_notes: list[str]
