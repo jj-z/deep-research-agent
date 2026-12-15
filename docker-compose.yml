@@ -1,0 +1,50 @@
+# 本地开发用的 PostgreSQL 16 + pgvector。
+#
+# 为什么用 pgvector/pgvector:pg16 而不是官方 postgres:16：
+# 官方镜像不含向量扩展，要自己装编译工具链去 build；这个社区镜像已预装 vector 扩展，
+# 启动后 CREATE EXTENSION vector 即可用（见 docker/postgres/init.sql）。
+# 注意：compose v2 不需要写 version: 字段，写了反而会警告。
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: dra-postgres
+
+    environment:
+      # 这三个值必须与 .env 里 DATABASE_URL 的 用户名/密码/库名 完全一致，
+      # 否则代码能启动、连库时却认证失败，报错信息还比较绕。
+      POSTGRES_USER: dra
+      POSTGRES_PASSWORD: dra_dev_password
+      POSTGRES_DB: dra
+      # 强制 UTF-8，避免不同机器默认编码不同导致中文入库乱码
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+
+    ports:
+      # 左边是宿主机端口，右边是容器内端口（容器里永远是 5432，不用改）。
+      # 这里特意用 55432 而不用默认 5432：本机已安装 PostgreSQL 18 的 Windows 服务
+      # （postgresql-x64-18）并占用 5432，容器虽然能起，但 localhost:5432 会连到本机那套库，
+      # 表现是"密码认证失败"，很容易误判成密码写错。
+      # 改这里时，必须同步改 .env 里 DATABASE_URL 的端口。
+      - "55432:5432"
+
+    volumes:
+      # 命名卷比绑定目录（./data:/var/lib/...）可靠：Windows 上文件权限映射经常出问题，
+      # 命名卷由 Docker 自己管理，性能与权限都正常。
+      - pgdata:/var/lib/postgresql/data
+      # 只在"数据卷为空"的首次启动时执行；已有数据不会重跑，改了脚本要 down -v 才生效。
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+
+    healthcheck:
+      # 容器状态 "running" 不等于"能接受连接"（Postgres 启动要初始化完才监听端口），
+      # 所以用 pg_isready 探活，后续跑 M0 第 5 步时可以等 healthy 再连，而不是 sleep 猜时间。
+      test: ["CMD-SHELL", "pg_isready -U dra -d dra"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+    # 电脑重启或 Docker 重启后自动拉起；手动 stop 的不会自动复活
+    restart: unless-stopped
+
+volumes:
+  pgdata:

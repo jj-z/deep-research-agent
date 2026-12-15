@@ -76,4 +76,32 @@ pydantic 2.14 里 `PostgresDsn` 是 `_BaseMultiHostUrl` 的子类：
 - 换服务商只改 `.env` 的 `LLM_BASE_URL` / `LLM_MODEL`，代码不用动——这正是"走兼容协议"的价值
 - 模型名会随平台迭代（当前用 `glm-4.6`），以控制台"模型广场"为准，别写死在代码里
 
+### 坑 8：宿主机已装 PostgreSQL 18 占用 5432，容器"起来了"但连到了本机库
+
+现象：`docker compose up -d` 显示容器 healthy，但 Python 连库报
+`psycopg.OperationalError: connection failed: ... 用户 "dra" Password 认证失败`。
+
+原因：本机装有 PostgreSQL 18 的 Windows 服务（`postgresql-x64-18`，状态 Running），
+它占着 `0.0.0.0:5432`；容器虽然也做了 5432 映射，但 `localhost:5432` 的流量被本机那套库接走了。
+容器语法没错、密码也没错，是**端口归属**的问题，报错信息会把人往"密码写错"上带。
+
+排查命令：
+
+```powershell
+Get-NetTCPConnection -LocalPort 5432 -State Listen | Select-Object LocalAddress, OwningProcess
+# 拿到 OwningProcess 后看进程名，若为 postgres 而不是 com.docker.backend / wslrelay，就是冲突
+Get-Service *postgres*
+```
+
+判据：端口映射正常时，宿主机那一侧的监听进程应是 `wslrelay`（Docker 的转发进程）。
+
+解决（本项目的做法）：宿主机端口改用 `55432`，容器内仍是 5432。
+
+- `docker-compose.yml`：`ports: ["55432:5432"]`
+- `.env` / `.env.example`：`DATABASE_URL=postgresql://dra:...@localhost:55432/dra`
+
+附带提醒：`docker/postgres/init.sql` 只在**数据卷为空**时执行，改了它必须 `docker compose down -v` 才生效，
+而 `down -v` 会删除数据卷里的数据。
+
+
 
