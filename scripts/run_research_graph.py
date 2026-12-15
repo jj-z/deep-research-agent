@@ -1,46 +1,55 @@
-"""跑一次 M2 五节点骨架图（不调用 LLM）。
+"""跑一次 M2 五节点图（planner/searcher 已接真实实现）。
 
 跑法（项目根目录）：
 
     uv run python scripts/run_research_graph.py
 
-观察四点：
-1. 节点执行顺序是否为 planner → searcher → reader → writer → critic；
-2. 第一轮 Critic 打回后是否真的回到 searcher（循环发生了几次）；
-3. evidence 是否在累积（reducer=operator.add 生效，第二轮应比第一轮多）；
-4. max_iterations=1 时是否被上限强制结束，而不是永远循环。
+会消耗：1 次 LLM 拆解 + N 次搜索（N = 子问题数）。
+观察：
+1. Planner 拆出的子问题是否可当搜索词用；
+2. 每个子问题是否都拿到了证据（evidence 条数 ≈ 子问题数 × 2）；
+3. Critic 是否通过；若有子问题搜不到，是否触发了查询改写与第二轮。
 """
+
+import asyncio
 
 from dra.graph.research import build_research_graph, initial_state
 
 QUESTION = "LangGraph 的 Checkpoint 机制如何实现断点续跑？"
 
 
-def run(max_iterations: int) -> None:
+async def main() -> None:
     app = build_research_graph()
-    state = initial_state(QUESTION, max_iterations=max_iterations)
+    state = initial_state(QUESTION, max_iterations=2)
 
-    print(f"\n=== max_iterations = {max_iterations} ===")
+    print("研究问题:", QUESTION)
     final: dict = {}
-    # stream_mode="values" 每一步给出**完整状态**（而不是增量），
-    # 好处是最后一块就是最终状态，不用再 invoke 一次
-    for snapshot in app.stream(state, stream_mode="values"):
+    # 图里现在有 async 节点，必须用 astream / ainvoke 而不是 stream / invoke
+    async for snapshot in app.astream(state, stream_mode="values"):
         final = snapshot
-        evidence_count = len(snapshot.get("evidence", []))
         print(
             f"  iterations={snapshot.get('iterations')} "
-            f"evidence={evidence_count} "
-            f"queries={len(snapshot.get('queries', []))} "
+            f"子问题={len(snapshot.get('sub_questions', []))} "
+            f"pending={len(snapshot.get('pending', []))} "
+            f"evidence={len(snapshot.get('evidence', []))} "
             f"verdict={snapshot.get('verdict')}"
         )
 
-    print("  最终证据数:", len(final.get("evidence", [])))
-    print("  最终引用数:", len(final.get("citations", [])))
-    print("  草稿长度:", len(final.get("draft", "")))
-    if final.get("revision_notes"):
-        print("  最后一轮的修订意见:", final["revision_notes"])
+    print("\n子问题:")
+    for question in final.get("sub_questions", []):
+        print("  -", question)
+
+    print("\n实际发出的查询:")
+    for query in final.get("queries", []):
+        print("  -", query)
+
+    print("\n证据来源:")
+    for item in final.get("evidence", []):
+        print("  -", item["source"])
+
+    print("\n最终 verdict:", final.get("verdict"))
+    print("修订意见:", final.get("revision_notes") or "无")
 
 
 if __name__ == "__main__":
-    run(max_iterations=3)  # 正常情况：第二轮就该通过
-    run(max_iterations=1)  # 上限兜底：只跑一轮，质量不够也必须结束
+    asyncio.run(main())

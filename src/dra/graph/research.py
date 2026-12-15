@@ -1,15 +1,12 @@
-"""M2 第一步：五节点状态图骨架（暂不接 LLM）。
-
-图长这样，其中 Critic → Searcher 是全图唯一的循环：
+"""M2 五节点状态图：planner → searcher → reader → writer → critic（+ 唯一循环）。
 
     START → planner → searcher → reader → writer → critic ─┬─(pass)──→ END
                             ▲                              │
                             └────────(revise)──────────────┘
 
-本步刻意用**确定性的假逻辑**代替 LLM 调用（同 M0 第 4 步的思路）：
-先把"状态怎么流动、循环怎么停、每步写了哪个字段"验证清楚。
-M2 第二、三步再把 planner/searcher/reader/writer/critic 逐个换成真实实现，
-届时如果出问题，能立刻判断是"编排错了"还是"模型/提示词的问题"。
+当前进度（M2 第二步）：
+- planner / searcher：**真实实现**（LLM 拆解 + 并发搜索）
+- reader / writer / critic：仍是确定性假逻辑，M2 第三步换成 LLM
 
 五个节点的职责与 SPEC 第 5 节一一对应：
 - planner  ：把问题拆成可检索的子问题
@@ -19,9 +16,13 @@ M2 第二、三步再把 planner/searcher/reader/writer/critic 逐个换成真�
 - critic   ：逐条核对证据是否支撑结论，不足则打回 Searcher
 """
 
+import asyncio
+
 from langgraph.graph import END, START, StateGraph
 
-from dra.graph.state import Evidence, ResearchState
+from dra.agents.planner import plan_research
+from dra.agents.searcher import search_sub_questions
+from dra.graph.state import ResearchState
 
 # 证据平均分达到多少算"够用"。0.6 是刻意选的中位数：
 # 太高会反复重试浪费额度，太低则大量弱证据进 Writer。
@@ -30,54 +31,34 @@ SCORE_THRESHOLD = 0.6
 # 默认循环上限。SPEC 5.2 明确提出必须限制重试次数，否则条件永远不满足时会一直烧 token。
 DEFAULT_MAX_ITERATIONS = 3
 
-# 假实现里每个子问题伪造几条证据，用来观察 reducer 的累积行为
-FAKE_EVIDENCE_PER_QUESTION = 2
 
+async def planner_node(state: ResearchState) -> dict[str, list[str]]:
+    """把研究问题拆成子问题（真实实现：LLM + 结构化输出）。
 
-def planner_node(state: ResearchState) -> dict[str, list[str]]:
-    """把研究问题拆成子问题。
-
-    真实实现（M2 第二步）是让模型输出结构化 JSON；这里用模板拼接，
-    目的是让后续节点有确定的输入，便于观察流转。
+    写成 async 并要求内部用 `to_thread`：LangChain 的 `invoke` 是同步阻塞调用，
+    直接放在异步节点里会卡住事件循环，让并发抓取/搜索全部变成串行。
     """
-    sub_questions = [
-        f"{state['question']} — 核心概念是什么",
-        f"{state['question']} — 具体如何实现",
-        f"{state['question']} — 有什么限制与注意事项",
-    ]
-    # pending 与 sub_questions 分开：sub_questions 是"要回答什么"（不变），
-    # pending 是"这一轮还要检索什么"（会被 Searcher 清空、被 Critic 重新填满）
+    plan = await asyncio.to_thread(plan_research, state["question"])
+    sub_questions = [item.question for item in plan.sub_questions]
+    # pending 与 sub_questions 分开：前者会被 Searcher 清空、被 Critic 回填
     return {"sub_questions": sub_questions, "pending": sub_questions}
 
 
-def searcher_node(state: ResearchState) -> dict[str, object]:
-    """检索节点：为 pending 里的每个子问题生成证据。
+async def searcher_node(state: ResearchState) -> dict[str, object]:
+    """检索节点（真实实现：并发搜索子问题，产出证据）。
 
-    假实现的关键设计：**每轮回合证据质量更高**（score 随 iterations 上升），
-    这样才能演示"第一轮不够 → Critic 打回 → 第二轮变好 → 通过"的真实场景。
+    第一次进入时 pending 是 Planner 拆出的全部子问题；
+    被 Critic 打回后再次进入时，pending 只剩上一轮没搜到证据的那些。
     """
-    iteration = state["iterations"] + 1
-    base_score = min(0.9, 0.35 + 0.25 * iteration)
+    outcome = await search_sub_questions(state["pending"], attempt=state["iterations"] + 1)
 
-    new_evidence: list[Evidence] = []
-    new_queries: list[str] = []
-    for question in state["pending"]:
-        # 真实实现会把改写后的查询记进 queries（F3 要求可见），这里用后缀模拟改写
-        new_queries.append(f"{question}（第 {iteration} 轮查询）")
-        for index in range(FAKE_EVIDENCE_PER_QUESTION):
-            new_evidence.append(
-                Evidence(
-                    question=question,
-                    source=f"https://example.com/fake/{iteration}/{index}",
-                    content=f"关于「{question}」的模拟证据片段 {index}（第 {iteration} 轮）",
-                    # 同一轮的证据分数略有差异，避免"所有分数相同"这种不真实的情况
-                    score=max(0.0, base_score - 0.05 * index),
-                )
-            )
-
-    # evidence / queries 在 state 里声明了 reducer=operator.add，所以这里只返回"新增部分"，
-    # 框架会自动追加到已有列表后面，不需要自己读旧值再拼接
-    return {"evidence": new_evidence, "queries": new_queries, "iterations": iteration}
+    # evidence / queries 有 reducer=operator.add，这里只返回本轮新增部分
+    return {
+        "evidence": outcome.evidence,
+        "queries": outcome.queries,
+        "pending": outcome.still_pending,
+        "iterations": state["iterations"] + 1,
+    }
 
 
 def reader_node(state: ResearchState) -> dict[str, list[str]]:
@@ -119,25 +100,28 @@ def writer_node(state: ResearchState) -> dict[str, object]:
 def critic_node(state: ResearchState) -> dict[str, object]:
     """审校节点：判断现有证据是否足够支撑报告。
 
-    两个判定条件（顺序即优先级）：
-    1. 还有 pending 没检索完 → 必须打回；
-    2. 证据平均分低于阈值 → 打回，并写明缺什么（revision_notes 会喂回 Searcher）。
+    判定顺序即优先级：
+    1. 还有子问题没搜到证据 → 打回，让 Searcher 改写查询再试；
+    2. 一条要点都没有（全部证据低于阈值）→ 打回；
+    3. 否则通过。
+
+    M2-3 会把这里换成 LLM 逐条核对"引用是否真的支持论点"，判定依据从
+    "有没有搜到"升级为"搜到的东西是否说得通"。
     """
+    if state["pending"]:
+        return {
+            "verdict": "revise",
+            "revision_notes": [f"以下子问题未检索到可用证据：{'；'.join(state['pending'])}"],
+        }
+
     scores = [item["score"] for item in state["evidence"]]
     average = sum(scores) / len(scores) if scores else 0.0
 
-    if not state["notes"]:
+    if not state["notes"] or average < SCORE_THRESHOLD:
         return {
             "verdict": "revise",
-            "revision_notes": ["没有任何要点达到阈值，需要补充更相关的证据"],
-            # 打回时重置 pending，Searcher 才知道要为哪些问题再检索一轮
-            "pending": state["sub_questions"],
-        }
-
-    if average < SCORE_THRESHOLD:
-        return {
-            "verdict": "revise",
-            "revision_notes": [f"证据平均相关度 {average:.2f} 低于阈值 {SCORE_THRESHOLD}，需改写查询重试"],
+            "revision_notes": [f"证据不足（平均相关度 {average:.2f} < {SCORE_THRESHOLD}），需补充检索"],
+            # 全部子问题重新进 pending，让 Searcher 用改写后的查询再来一轮
             "pending": state["sub_questions"],
         }
 
