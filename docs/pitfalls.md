@@ -123,6 +123,26 @@ Get-Service *postgres*
 - 异步场景用 `AsyncPostgresSaver`（`from_conn_string` 配 `async with`）
 - M0 先不同时引入两套写法，等 M2 接 SSE 时再统一换成异步版本
 
+### 坑 11：Windows 上 psycopg 异步连接与默认事件循环不兼容
+
+现象：`/health` 里用 `await psycopg.AsyncConnection.connect(...)` 始终返回 503，
+但同步连接一切正常。直接跑诊断脚本能看到真正的原因：
+
+```
+InterfaceError: Psycopg cannot use the 'ProactorEventLoop' to run in async mode.
+```
+
+原因：Windows 上 asyncio 默认是 `ProactorEventLoop`，psycopg 的异步实现只支持 `SelectorEventLoop`。
+
+两种解法：
+
+1. **M0 采取的做法**：把端点写成同步 `def`，内部用同步 `psycopg.connect`。
+   FastAPI 会把同步端点丢进线程池执行，同样不会阻塞事件循环，且跨平台，不需要额外配置。
+2. **需要异步连接时**（M2 用 `AsyncPostgresSaver` 会碰到）：创建事件循环前设置
+   `asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())`，
+   注意必须在 uvicorn 建 loop **之前**设置，写在 `main.py` 里已经来不及。
+
+
 
 
 
