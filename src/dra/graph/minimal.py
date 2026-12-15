@@ -66,11 +66,16 @@ def route_after_review(state: ResearchState) -> str:
     return "draft"  # 带着新草稿回到起草节点，形成循环
 
 
-def build_minimal_graph():
+def build_minimal_graph(checkpointer=None):
     """组装并编译最小图，返回可调用对象。
 
-    返回的是 `CompiledStateGraph`，提供 invoke（一次性跑完）与 stream（逐节点输出）等方法。
-    这里不写返回类型注解，是因为框架的返回类型名较长，等 M2 用到 get_state 时再引入更合适。
+    `checkpointer` 传 None 时图不落库（M0 第 4 步的用法）；传入 PostgresSaver 后，
+    每走完一个 super-step 就会把完整状态写进 PostgreSQL（第 5 步的用法）。
+    参数不写类型注解是刻意的：M0 先不引入 Checkpointer 的抽象基类，
+    等 M2 真正需要"内存/Postgres 两种实现切换"时再补。
+
+    返回的是 `CompiledStateGraph`，提供 invoke（一次性跑完）、stream（逐节点输出）、
+    get_state / get_state_history（读回已落库的状态）等方法。
     """
     graph = StateGraph(ResearchState)
 
@@ -88,7 +93,7 @@ def build_minimal_graph():
         {"end": END, "draft": "draft"},
     )
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
 def run(question: str) -> None:

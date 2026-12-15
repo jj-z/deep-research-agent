@@ -103,5 +103,26 @@ Get-Service *postgres*
 附带提醒：`docker/postgres/init.sql` 只在**数据卷为空**时执行，改了它必须 `docker compose down -v` 才生效，
 而 `down -v` 会删除数据卷里的数据。
 
+### 坑 9：复用同一个 `thread_id` 会让 checkpoint 历史越滚越长
+
+现象：第一次跑 M0 第 5 步的演示脚本，历史快照显示 6 条；第二次跑变成 12 条，
+里面混着上一次运行留下的记录，看着像"状态没清干净"。
+
+原因：`thread_id` 是时间线的身份，不是运行次数。同一个 id 反复 invoke，
+框架会一直往同一条时间线上追加 checkpoint（这是断点续跑的前提，不是 bug）。
+
+- 演示脚本每次用 `uuid4().hex[:6]` 生成新 id（见 `src/dra/graph/checkpoint_demo.py`）
+- 真实任务里 `thread_id` 就是任务 ID，一个任务一个 id，天然不会混
+- 想清理只能删数据卷（`docker compose down -v`），**不要手工 delete `checkpoints` 表里的行**
+
+### 坑 10：`PostgresSaver` 是同步上下文管理器，但 FastAPI 是 async
+
+`with PostgresSaver.from_conn_string(...) as saver:` 是同步写法，M0 的脚本够用；
+但 FastAPI 的路由是 `async def`，在里面直接用它会把事件循环卡住。
+
+- 异步场景用 `AsyncPostgresSaver`（`from_conn_string` 配 `async with`）
+- M0 先不同时引入两套写法，等 M2 接 SSE 时再统一换成异步版本
+
+
 
 
