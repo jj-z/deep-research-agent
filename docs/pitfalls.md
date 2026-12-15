@@ -47,3 +47,33 @@ Windows 自带 `C:\Users\pmm\AppData\Local\Microsoft\WindowsApps\python.exe` 占
 
 - 判断真实版本：`uv run python --version`
 - 本项目统一用 `uv run` / `uv sync`，不依赖全局 `python`
+
+### 坑 5：`.env` 里留空得到的是空字符串，不是 None
+
+`SEARCH_API_KEY=` 这种写法，pydantic-settings 默认会把空字符串当成"已提供"，于是字段值是 `SecretStr('')` 而不是 `None`，后续 `if settings.search_api_key:` 这类判断就会误判。
+
+- 解决：`SettingsConfigDict(env_ignore_empty=True)`，把空值视为未配置（已在 `src/dra/config.py` 启用）
+
+### 坑 6：`PostgresDsn` 拿不到 `.host` / `.port`，且 repr 会带出密码
+
+pydantic 2.14 里 `PostgresDsn` 是 `_BaseMultiHostUrl` 的子类：
+
+- `.host` 这个属性在当前版本会抛 `AttributeError: 'MultiHostUrl' object has no attribute 'host'`
+- `.port` 根本不存在
+- 正确取法：`settings.database_url.hosts()`，返回 `[{'username': ..., 'password': ..., 'host': ..., 'port': ...}]`；只为连接数据库时直接用 `str(settings.database_url)`
+- 另外一个隐患：`print(settings)` 时 `llm_api_key` 会被 `SecretStr` 脱敏成 `**********`，但 `database_url` 是 `PostgresDsn`，**repr 会明文带出密码**。所以日志里不要整体打印 `settings`
+
+### 坑 7：智谱的兼容端点是 `/api/paas/v4`，不是 `/v1`
+
+智谱 GLM 支持 OpenAI 兼容协议，但路径不同：
+
+| 服务商 | base_url |
+|---|---|
+| OpenAI | `https://api.openai.com/v1` |
+| 智谱 GLM | `https://open.bigmodel.cn/api/paas/v4` |
+| DeepSeek | `https://api.deepseek.com` |
+
+- 换服务商只改 `.env` 的 `LLM_BASE_URL` / `LLM_MODEL`，代码不用动——这正是"走兼容协议"的价值
+- 模型名会随平台迭代（当前用 `glm-4.6`），以控制台"模型广场"为准，别写死在代码里
+
+
